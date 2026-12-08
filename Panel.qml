@@ -80,7 +80,11 @@ Panel {
       return
     }
     dndProc.epoch = dndEpoch
-    dndProc.command = ["omarchy-shell", "notifications", method]
+    // Omarchy 4.6 renamed the read to isDnd; ask for whichever exists and
+    // print only the answer, so a "Function not found" can't poison the reply.
+    dndProc.command = method === "dndState"
+      ? ["bash", "-c", "out=$(omarchy-shell notifications isDnd 2>/dev/null) || out=$(omarchy-shell notifications dndState 2>/dev/null); printf '%s\\n' \"$out\""]
+      : ["omarchy-shell", "notifications", method]
     dndProc.running = true
   }
 
