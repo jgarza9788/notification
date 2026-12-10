@@ -80,6 +80,37 @@ ok "prune keeps lines after a damaged one" '[[ $(wc -l < "$NS_STORE/archive.json
 
 ok "archive is private" '[[ $(stat -c %a "$NS_STORE") == 700 ]]'
 
+# Omarchy 4.5 keeps the rows in live.json / history.json arrays, with `ts` in
+# seconds and random keys, instead of one file per toast.
+export NS_SRC_DIR=$tmp/v6/src NS_STORE=$tmp/v6/store
+mkdir -p "$NS_SRC_DIR"
+ts_live=$(( $(date +%s) - 5 ))
+ts_hist=$(( ts_live - 60 ))
+printf '[{"key":"ab12cd34ef","app":"Signal","summary":"array live","body":"b","ts":%s}]\n' "$ts_live" > "$NS_SRC_DIR/live.json"
+printf '[{"key":"zz98yy77xx","app":"Slack","summary":"array history","body":"b","ts":%s,"closed_ts":%s,"closed_reason":"expired"}]\n' "$ts_hist" "$ts_hist" > "$NS_SRC_DIR/history.json"
+"$store_bin" sync >/dev/null
+ok "array store sync" '[[ $("$store_bin" list | jq length) == 2 ]]'
+ok "array store ts in seconds becomes ms" '[[ $("$store_bin" list | jq -r ".[0].timestamp") == $((ts_live * 1000)) ]]'
+ok "array live keys" '[[ $("$store_bin" live | jq -r ".[0]") == ab12cd34ef ]]'
+"$store_bin" sync >/dev/null
+ok "array store no duplicates" '[[ $("$store_bin" list | jq length) == 2 ]]'
+"$store_bin" clear >/dev/null
+"$store_bin" sync >/dev/null
+ok "array clear survives sync" '[[ $("$store_bin" list | jq length) == 0 ]]'
+
+# A tombstoned key starting with a dash must not be read as a grep option (it
+# used to swallow the rest of the loop), and rows after it still archive.
+printf -- '--\n' >> "$NS_STORE/removed"
+ts_dash=$(( ts_live + 10 ))
+printf '[{"key":"--","app":"Dash","summary":"dash row","ts":%s},{"key":"afterdash_1","app":"Dash","summary":"after dash","ts":%s}]\n' \
+  "$ts_dash" "$ts_dash" > "$NS_SRC_DIR/live.json"
+timeout 15 "$store_bin" sync >/dev/null; sync_rc=$?
+ok "sync survives a dash key" '[[ $sync_rc == 0 ]]'
+ok "row after the dash key archived" '[[ $("$store_bin" list | jq -r "[.[] | select(.key == \"afterdash_1\")] | length") == 1 ]]'
+ok "dash key stays removed" '[[ $("$store_bin" list | jq -r "[.[] | select(.key == \"--\")] | length") == 0 ]]'
+"$store_bin" remove afterdash_1 >/dev/null
+ok "remove accepts an underscore key" '[[ $("$store_bin" list | jq -r "[.[] | select(.key == \"afterdash_1\")] | length") == 0 ]]'
+
 echo
 (( failed == 0 )) && echo "all passed" || echo "$failed failed"
 exit $(( failed > 0 ))

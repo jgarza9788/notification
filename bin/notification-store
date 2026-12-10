@@ -62,7 +62,7 @@ with_lock() { ( exec 9>"$lock_file"; flock 9; "$@" ); }
 now_ms() { printf '%s' "$(($(date +%s%N) / 1000000))"; }
 
 have_key() { grep -qF "\"key\":\"$1\"" "$archive" 2>/dev/null; }
-was_removed() { grep -qxF "$1" "$removed_file" 2>/dev/null; }
+was_removed() { grep -qxF -e "$1" "$removed_file" 2>/dev/null; }
 
 # Copy a local image next to the archive (≤ 5 MB, must really be an image),
 # print its new path, or "" when it can't be kept.
@@ -79,29 +79,29 @@ copy_image() {
 
 is_path() { [[ $1 == /* || $1 == file:///* ]]; }
 
-# Archive one service file; prints the entry when it is new. Keyed by the
-# file name (<timestamp>-<id>), which stays the same when the service moves a
-# toast into history, so each notification is archived once.
-ingest() {
-  local file=$1 key icon image file_src entry
-  key=$(basename -- "$file" .json)
-  [[ $key =~ ^[0-9]+-[0-9]+$ ]] || return 0
+# Build one archive entry from a stored row. Omarchy 4.5 and later writes the
+# rows in live.json / history.json (arrays) with `ts` in seconds; 4.4 and
+# earlier wrote one object per file, keyed by the file name, with
+# `timestamp` in ms.
+row_entry() {
+  local row=$1 key icon image file_src entry
+  key=$(printf '%s' "$row" | jq -r '(.key // "") | tostring' 2>/dev/null)
+  [[ -n ${2:-} ]] && key=$2
+  [[ $key =~ ^[A-Za-z0-9_-]{1,120}$ ]] || return 0
   have_key "$key" && return 0
   was_removed "$key" && return 0
-  [[ -s $file ]] || return 0
-  jq -e 'type == "object"' "$file" >/dev/null 2>&1 || return 0
 
-  icon=$(jq -r '.appIcon // ""' "$file")
-  image=$(jq -r '.image // ""' "$file")
+  icon=$(printf '%s' "$row" | jq -r '.appIcon // ""' 2>/dev/null)
+  image=$(printf '%s' "$row" | jq -r '.image // ""' 2>/dev/null)
   is_path "$icon" && icon=$(copy_image "$icon" "$key" icon)
   is_path "$image" && image=$(copy_image "$image" "$key" image)
   # A screenshot/camera toast's action points at the picture. Keep that path
   # (never the command itself) so Enter can open the picture later.
-  file_src=$(jq -r '.execArgv // "" | (if type == "string" then (fromjson? // []) else . end)
+  file_src=$(printf '%s' "$row" | jq -r '.execArgv // "" | (if type == "string" then (fromjson? // []) else . end)
       | if type == "array" then .[] else empty end | strings
-      | select(test("^/.*\\.(png|jpe?g|webp|gif)$"; "i"))' "$file" 2>/dev/null | head -n 1)
+      | select(test("^/.*\\.(png|jpe?g|webp|gif)$"; "i"))' 2>/dev/null | head -n 1)
 
-  entry=$(jq -c --arg key "$key" --arg appIcon "$icon" --arg image "$image" --arg file "$file_src" '{
+  entry=$(printf '%s' "$row" | jq -c --arg key "$key" --arg appIcon "$icon" --arg image "$image" --arg file "$file_src" '{
       key: $key,
       id: (.id // 0),
       originalId: (.originalId // .id // 0),
@@ -113,11 +113,41 @@ ingest() {
       file: $file,
       glyph: (.glyph // "" | tostring),
       urgency: (.urgency // 1),
-      timestamp: ((.timestamp // 0 | tonumber? // 0) as $t | if $t > 0 then $t else ($key | split("-")[0] | tonumber) end)
-    }' "$file" 2>/dev/null) || return 0
+      timestamp: (((.timestamp // .ts // 0) | tonumber? // 0) as $t
+                  | if $t <= 0 then 0 elif $t < 100000000000 then ($t * 1000 | floor) else $t end)
+    }' 2>/dev/null) || return 0
   [[ -n $entry ]] || return 0
   printf '%s\n' "$entry" >> "$archive"
   printf '%s\n' "$entry"
+}
+
+# Archive one thing the service wrote: one of the arrays (live.json,
+# history.json) on Omarchy 4.5 and later, or a per-toast file before that.
+ingest() {
+  local file=$1 base row pending keys
+  [[ -s $file ]] || return 0
+  base=$(basename -- "$file" .json)
+  if [[ $base =~ ^[0-9]+-[0-9]+$ ]]; then
+    jq -e 'type == "object"' "$file" >/dev/null 2>&1 || return 0
+    row_entry "$(cat -- "$file")" "$base"
+    return 0
+  fi
+  jq -e 'type == "array"' "$file" >/dev/null 2>&1 || return 0
+  # Only the rows this archive has not seen, and that were not removed by
+  # hand: reprocessing the whole array on every close_write would mean a jq
+  # run per row each time, which is what made a sync after a clear crawl.
+  pending=$(jq -r '.[] | objects | .key // empty' "$file" 2>/dev/null \
+    | grep -vE '^[[:space:]]*$' | sort -u \
+    | comm -23 - <({ grep -o '"key":"[^"]*"' "$archive" 2>/dev/null \
+                      | cut -d'"' -f4; cat -- "$removed_file" 2>/dev/null; } | sort -u))
+  [[ -n $pending ]] || return 0
+  keys=$(printf '%s\n' "$pending" | jq -R . | jq -sc .)
+  while IFS= read -r row; do
+    [[ -n $row ]] || continue
+    row_entry "$row"
+  done < <(jq -c --argjson keys "$keys" \
+    '.[] | objects | select(((.key // "") | tostring) as $k | $keys | index($k))' \
+    "$file" 2>/dev/null)
 }
 
 sync_all() {
@@ -130,10 +160,13 @@ sync_all() {
 
 prune() {
   local cutoff kept key f
-  # Tombstones only matter while Omarchy still holds the source file.
+  # Tombstones only matter while Omarchy still holds the source.
   if [[ -s $removed_file ]]; then
     while IFS= read -r key; do
-      [[ -e $src_dir/$key.json || -e $src_history/$key.json ]] && printf '%s\n' "$key"
+      if [[ -e $src_dir/$key.json || -e $src_history/$key.json ]] \
+        || grep -qF "\"key\":\"$key\"" "$src_dir/live.json" "$src_dir/history.json" 2>/dev/null; then
+        printf '%s\n' "$key"
+      fi
     done < "$removed_file" > "$removed_file.tmp"
     mv -f "$removed_file.tmp" "$removed_file"
   fi
@@ -202,16 +235,24 @@ cmd_remove() {
   local key
   ensure_store
   (( $# > 0 )) || die "remove needs a key"
-  for key; do [[ $key =~ ^[A-Za-z0-9-]+$ ]] || die "remove needs a key"; done
+  for key; do [[ $key =~ ^[A-Za-z0-9_-]{1,120}$ ]] || die "remove needs a key"; done
   for key; do with_lock remove_key "$key"; done
   printf '{"ok":true,"removed":%s}\n' "$(json_str "$*")"
 }
 
 clear_all() {
   # Tombstone everything Omarchy still holds, in case its own clear fails.
-  local f
+  local f base
   for f in "$src_history"/*.json "$src_dir"/*.json; do
-    [[ -e $f ]] && basename -- "$f" .json
+    [[ -e $f ]] || continue
+    base=$(basename -- "$f")
+    case $base in
+      live.json | history.json)
+        jq -r '.[]? | objects | .key // empty | tostring' "$f" 2>/dev/null ;;
+      *)
+        base=${base%.json}
+        [[ $base =~ ^[0-9]+-[0-9]+$ ]] && printf '%s\n' "$base" ;;
+    esac
   done > "$removed_file"
   : > "$archive"
   rm -f -- "$images"/*
@@ -222,15 +263,25 @@ cmd_clear() {
   with_lock clear_all
   # Otherwise the next sync would bring Omarchy's last 10 straight back.
   if [[ -z ${NS_SRC_DIR:-} ]] && command -v omarchy-shell >/dev/null 2>&1; then
-    omarchy-shell notifications clear >/dev/null 2>&1 || true
+    # 4.5 renamed the target method to dismissAll; older builds had clear. It
+    # closes the toasts on screen; the tombstones above are what keep
+    # history.json from refilling the archive on the next sync.
+    omarchy-shell notifications dismissAll >/dev/null 2>&1 \
+      || omarchy-shell notifications clear >/dev/null 2>&1 || true
   fi
   printf '{"ok":true,"cleared":true}\n'
 }
 
-# A toast's file sits in the service's top-level directory while it is on
-# screen and moves into history/ when it leaves.
+# A toast sits in live.json while it is on screen (4.4 and earlier kept one
+# per toast in the service's top-level directory).
 cmd_live() {
-  local f keys=()
+  local f keys=() out
+  if [[ -s $src_dir/live.json ]] && jq -e 'type == "array"' "$src_dir/live.json" >/dev/null 2>&1; then
+    out=$(jq -c 'sort_by(.ts // 0) | reverse | map((.key // "") | tostring) | map(select(. != ""))' \
+            "$src_dir/live.json" 2>/dev/null)
+    printf '%s\n' "${out:-[]}"
+    return 0
+  fi
   for f in "$src_dir"/*.json; do
     [[ -e $f ]] || continue
     f=$(basename -- "$f" .json)
