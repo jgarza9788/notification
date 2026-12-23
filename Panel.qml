@@ -482,9 +482,61 @@ Panel {
   //     toast's own default action, exactly as clicking it would (the IPC
   //     can only reach the most recent popup);
   //  2. it pointed at a picture (screenshot, camera) -> open the picture;
-  //  3. otherwise focus the app that sent it.
+  //  3. otherwise focus the app's window (trying StartupWMClass when known),
+  //     or launch/un-hide its installed .desktop entry if no window is open.
   // A stored command is never re-run: anything can send a notification.
-  Process { id: focusProc }
+  Process {
+    id: focusProc
+    property var patterns: []
+    property int step: 0
+    property string launchDesktopId: ""
+    property var pending: null
+
+    onExited: function(exitCode) {
+      if (pending) {
+        var next = pending
+        pending = null
+        Qt.callLater(function() { root.startFocus(next.patterns, next.launchDesktopId) })
+        return
+      }
+      if (exitCode === 0) {
+        patterns = []
+        launchDesktopId = ""
+        return
+      }
+      step++
+      if (step < patterns.length) {
+        command = [root.omarchyPath + "/bin/omarchy-hyprland-focus-app", patterns[step]]
+        Qt.callLater(function() { focusProc.running = true })
+        return
+      }
+      var desktopId = launchDesktopId
+      patterns = []
+      launchDesktopId = ""
+      if (Model.isSafeDesktopId(desktopId)) {
+        Util.execArgv(["uwsm-app", "--", "gtk-launch", "--", desktopId + ".desktop"])
+      }
+    }
+  }
+
+  function startFocus(patterns, launchDesktopId) {
+    if (focusProc.running) {
+      focusProc.pending = { patterns: patterns, launchDesktopId: launchDesktopId }
+      return
+    }
+    focusProc.pending = null
+    focusProc.patterns = patterns
+    focusProc.step = 0
+    focusProc.launchDesktopId = launchDesktopId
+    focusProc.command = [omarchyPath + "/bin/omarchy-hyprland-focus-app", patterns[0]]
+    focusProc.running = true
+  }
+
+  function desktopEntryFor(entry) {
+    var values = DesktopEntries.applications && DesktopEntries.applications.values
+      ? DesktopEntries.applications.values : []
+    return Model.matchDesktopEntry(entry, values)
+  }
 
   function activate(index) {
     var entry = shown[index]
@@ -506,10 +558,14 @@ Panel {
       close()
       return
     }
-    var target = Model.focusTarget(entry)
-    if (target !== "") {
-      focusProc.command = [omarchyPath + "/bin/omarchy-hyprland-focus-app", target]
-      focusProc.running = true
+    var desktop = desktopEntryFor(entry)
+    var patterns = Model.focusPatterns(entry, desktop)
+    var launchId = (desktop && !desktop.runInTerminal && Model.isSafeDesktopId(desktop.id))
+      ? String(desktop.id) : ""
+    if (patterns.length > 0) {
+      startFocus(patterns, launchId)
+    } else if (launchId !== "") {
+      Util.execArgv(["uwsm-app", "--", "gtk-launch", "--", launchId + ".desktop"])
     }
     close()
   }

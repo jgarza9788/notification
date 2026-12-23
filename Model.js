@@ -175,6 +175,116 @@ function focusTarget(entry) {
   return ""
 }
 
+function isSafeDesktopId(id) {
+  var s = String(id || "")
+  return /^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$/.test(s) && s.indexOf("..") < 0
+}
+
+function slug(text) {
+  return String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, "")
+}
+
+function lastSegment(text) {
+  var parts = String(text || "").toLowerCase().split(".")
+  for (var i = parts.length - 1; i >= 0; i--) {
+    if (parts[i]) return parts[i]
+  }
+  return ""
+}
+
+var GENERIC_SEGMENTS = { desktop: 1, app: 1, application: 1, client: 1, viewer: 1 }
+
+// Match a notification entry to an installed visible desktop entry in strict
+// priority order: exact id/startupClass, exact name, then slug/last dotted
+// segment (excluding generic segments).
+function matchDesktopEntry(entry, desktopEntries) {
+  var iconCand = isPlainAppName(entry && entry.appIcon) ? String(entry.appIcon).trim() : ""
+  var appCand = isPlainAppName(entry && entry.app) ? String(entry.app).trim() : ""
+  if (iconCand === "" && appCand === "") return null
+
+  var raw = desktopEntries || []
+  var visible = []
+  var i, e
+  for (i = 0; i < raw.length; i++) {
+    e = raw[i]
+    if (!e || e.noDisplay || !isSafeDesktopId(e.id)) continue
+    visible.push(e)
+  }
+
+  var cands, j, c, cl, cSlug
+  // Tier 1: exact id or startupClass
+  cands = [iconCand, appCand]
+  for (j = 0; j < cands.length; j++) {
+    c = cands[j]
+    if (c === "") continue
+    cl = c.toLowerCase()
+    for (i = 0; i < visible.length; i++) {
+      e = visible[i]
+      if (String(e.id || "").toLowerCase() === cl ||
+          String(e.startupClass || "").toLowerCase() === cl) {
+        return e
+      }
+    }
+  }
+
+  // Tier 2: exact name
+  cands = [appCand, iconCand]
+  for (j = 0; j < cands.length; j++) {
+    c = cands[j]
+    if (c === "") continue
+    cl = c.toLowerCase()
+    for (i = 0; i < visible.length; i++) {
+      e = visible[i]
+      if (String(e.name || "").toLowerCase() === cl) return e
+    }
+  }
+
+  // Tier 3: slug or last dotted segment
+  cands = [iconCand, appCand]
+  for (j = 0; j < cands.length; j++) {
+    c = cands[j]
+    if (c === "") continue
+    cl = c.toLowerCase()
+    cSlug = slug(c)
+    if (cSlug.length < 3) continue
+    for (i = 0; i < visible.length; i++) {
+      e = visible[i]
+      if (slug(e.id) === cSlug ||
+          slug(e.startupClass) === cSlug ||
+          slug(e.name) === cSlug) {
+        return e
+      }
+      if (!GENERIC_SEGMENTS.hasOwnProperty(cl) &&
+          (lastSegment(e.id) === cl || lastSegment(e.startupClass) === cl)) {
+        return e
+      }
+    }
+  }
+
+  return null
+}
+
+// Ordered, case-insensitively deduplicated window class patterns for
+// omarchy-hyprland-focus-app.
+function focusPatterns(entry, desktopEntry) {
+  var raw = [
+    desktopEntry && desktopEntry.startupClass,
+    focusTarget(entry),
+    desktopEntry && desktopEntry.id
+  ]
+  var out = []
+  var seen = {}
+  for (var i = 0; i < raw.length; i++) {
+    var val = raw[i] ? String(raw[i]).trim() : ""
+    if (!isPlainAppName(val)) continue
+    var key = val.toLowerCase()
+    if (seen.hasOwnProperty(key)) continue
+    seen[key] = true
+    out.push(val)
+  }
+  return out
+}
+
 // Unread count: entries newer than lastSeen (newest first, so stop early).
 function unreadCount(entries, lastSeen) {
   var n = 0
@@ -202,6 +312,9 @@ if (typeof module !== "undefined") {
     isSafeImagePath: isSafeImagePath,
     isPlainAppName: isPlainAppName,
     focusTarget: focusTarget,
+    isSafeDesktopId: isSafeDesktopId,
+    matchDesktopEntry: matchDesktopEntry,
+    focusPatterns: focusPatterns,
     unreadCount: unreadCount
   }
 }
