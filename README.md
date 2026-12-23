@@ -57,7 +57,7 @@ what's new since you last opened the panel.
 1. **Still on screen as a toast**: runs the toast's own action, the same as
    clicking the toast.
 2. **Pointed at a picture** (screenshots, camera): opens the picture.
-3. **Otherwise**: focuses the app that sent it.
+3. **Otherwise**: focuses the app that sent it, or launches its installed desktop entry if no window is open (for example an app tucked in the system tray).
 
 The panel never re-runs a command stored with an old notification, because
 any program can send one.

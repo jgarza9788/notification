@@ -84,6 +84,52 @@ ok("focusTarget app", M.focusTarget({ app: "Slack", appIcon: "slack" }) === "Sla
 ok("focusTarget falls back to icon id", M.focusTarget({ app: "", appIcon: "com.mitchellh.ghostty" }) === "com.mitchellh.ghostty");
 ok("focusTarget nothing usable", M.focusTarget({ app: "", appIcon: "/x/y.png" }) === "");
 
+// desktop entry matching & focus patterns
+ok("desktop id accepts valid ids", M.isSafeDesktopId("com.anthropic.Claude") && M.isSafeDesktopId("google-chrome"));
+ok("desktop id rejects empty", !M.isSafeDesktopId(""));
+ok("desktop id rejects option", !M.isSafeDesktopId("-x"));
+ok("desktop id rejects traversal", !M.isSafeDesktopId("../a"));
+ok("desktop id rejects absolute path", !M.isSafeDesktopId("/bin/sh"));
+ok("desktop id rejects slash", !M.isSafeDesktopId("a/b"));
+
+const desktopEntries = [
+  { id: "omarchy-agent-claude", name: "Claude Code", startupClass: "org.omarchy.claude", noDisplay: false, runInTerminal: false },
+  { id: "claude-hidden", name: "Claude", startupClass: "Claude", noDisplay: true, runInTerminal: false },
+  { id: "com.anthropic.Claude", name: "Claude", startupClass: "com.anthropic.Claude", noDisplay: false, runInTerminal: false },
+  { id: "com.mitchellh.ghostty", name: "Ghostty", startupClass: "com.mitchellh.ghostty", noDisplay: false, runInTerminal: false },
+  { id: "google-chrome", name: "Google Chrome", startupClass: "Google-chrome", noDisplay: false, runInTerminal: false },
+  { id: "com.slack.Slack", name: "Slack Desktop", startupClass: "com.slack.Slack", noDisplay: false, runInTerminal: false },
+  { id: "org.telegram.desktop", name: "Telegram", startupClass: "org.telegram.desktop", noDisplay: false, runInTerminal: false },
+];
+ok("Claude matches exact name over Claude Code and skips noDisplay",
+  M.matchDesktopEntry({ app: "Claude", appIcon: "" }, desktopEntries)?.id === "com.anthropic.Claude");
+ok("appIcon matches exact id",
+  M.matchDesktopEntry({ app: "", appIcon: "com.mitchellh.ghostty" }, desktopEntries)?.id === "com.mitchellh.ghostty");
+ok("Google Chrome matches desktop entry",
+  M.matchDesktopEntry({ app: "Google Chrome", appIcon: "" }, desktopEntries)?.id === "google-chrome");
+ok("Slack matches by last dotted segment",
+  M.matchDesktopEntry({ app: "Slack", appIcon: "" }, desktopEntries)?.id === "com.slack.Slack");
+ok("generic segment desktop does not match org.telegram.desktop",
+  M.matchDesktopEntry({ app: "desktop", appIcon: "" }, desktopEntries) === null);
+ok("synthetic omarchy-action returns null",
+  M.matchDesktopEntry({ app: "omarchy-action", appIcon: "" }, desktopEntries) === null);
+
+ok("focusPatterns orders startupClass first and deduplicates for Google Chrome",
+  JSON.stringify(M.focusPatterns(
+    { app: "Google Chrome", appIcon: "" },
+    { id: "google-chrome", startupClass: "Google-chrome" }
+  )) === JSON.stringify(["Google-chrome", "Google Chrome"]));
+ok("focusPatterns deduplicates case-insensitively for Claude",
+  JSON.stringify(M.focusPatterns(
+    { app: "Claude", appIcon: "" },
+    { id: "com.anthropic.Claude", startupClass: "com.anthropic.Claude" }
+  )) === JSON.stringify(["com.anthropic.Claude", "Claude"]));
+ok("focusPatterns handles null desktopEntry",
+  JSON.stringify(M.focusPatterns(
+    { app: "omarchy-action", appIcon: "" },
+    null
+  )) === JSON.stringify(["omarchy-action"]));
+
 // unread
 ok("unreadCount", M.unreadCount(entries, 1) === 2);
 ok("unreadCount none", M.unreadCount(entries, 5) === 0);
